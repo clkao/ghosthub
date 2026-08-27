@@ -374,6 +374,31 @@ pub struct KwtWorktreeOpen {
     session_name: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KwtDirectoryWorkspaceOpen {
+    path: String,
+    session_name: String,
+}
+
+impl KwtDirectoryWorkspaceOpen {
+    #[must_use]
+    pub fn new(path: impl Into<String>, session_name: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            session_name: session_name.into(),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn session_name(&self) -> &str {
+        &self.session_name
+    }
+}
+
 impl KwtWorktreeOpen {
     #[must_use]
     pub fn new(

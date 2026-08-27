@@ -1054,12 +1054,14 @@ pub(crate) fn capture_kwt_worktree_removal_context(
     generation: &str,
     session_name: &str,
     tmux_socket_name: Option<&str>,
+    tmux_attach_mode: host::KwtTmuxAttachMode,
 ) -> Result<
     (
         RuntimeHost,
         host::WslEndpoint,
         host::WslRuntimeIdentity,
         Option<String>,
+        host::KwtTmuxAttachMode,
     ),
     WorkspaceError,
 > {
@@ -1112,6 +1114,7 @@ pub(crate) fn capture_kwt_worktree_removal_context(
                     && worktree.generation.as_deref() == Some(generation)
                     && worktree.session_name == session_name
                     && worktree.tmux_socket_name.as_deref() == tmux_socket_name
+                    && worktree.tmux_attach_mode == tmux_attach_mode
             })
         })
         .ok_or_else(|| {
@@ -1122,11 +1125,19 @@ pub(crate) fn capture_kwt_worktree_removal_context(
             "the primary checkout cannot be removed",
         ));
     }
+    if worktree.tmux_attach_mode == host::KwtTmuxAttachMode::Protected
+        && worktree.tmux_socket_name.is_none()
+    {
+        return Err(WorkspaceError::new(
+            "refresh KWT inventory before removing this protected worktree",
+        ));
+    }
     Ok((
         context.0,
         context.1,
         context.2,
         worktree.tmux_socket_name.clone(),
+        worktree.tmux_attach_mode,
     ))
 }
 

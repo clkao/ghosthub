@@ -1166,18 +1166,105 @@ pub(crate) fn capture_attach_request(
         }
         let (target, name) = match selection.kind() {
             SessionKind::Tmux => {
-                let session = context
-                    .snapshot
-                    .sessions()
-                    .iter()
-                    .find(|session| session.name() == selection.session())
-                    .ok_or_else(|| {
-                        WorkspaceError::new("session is not in the current inventory")
-                    })?;
-                (
-                    AttachTarget::Tmux(session.identity().clone()),
-                    session.name().to_owned(),
-                )
+                if let Some(mode) = selection.tmux_attach_mode() {
+                    require_current_kwt_selection(&scene.runtime, selection)?;
+                    let hosts = scene
+                        .runtime
+                        .hosts
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let host_item = hosts
+                        .iter()
+                        .find(|host| {
+                            host.id() == selection.host_id()
+                                && host.endpoint() == selection.endpoint()
+                        })
+                        .ok_or_else(|| {
+                            WorkspaceError::new("the selected WSL host is unavailable")
+                        })?;
+                    if let Some((project, worktree)) = host_item.projects().iter().find_map(|project| {
+                        project.worktrees().iter().find(|worktree| {
+                            worktree.session_name() == selection.session()
+                                && worktree.tmux_socket_name() == selection.tmux_socket_name()
+                                && worktree.tmux_attach_mode() == mode
+                                && worktree.path() == selection.worktree_path().unwrap_or_default()
+                                && worktree.generation() == selection.worktree_generation()
+                        }).map(|worktree| (project, worktree))
+                    }) {
+                        let target = match mode {
+                            host::KwtTmuxAttachMode::Direct => AttachTarget::Worktree {
+                                repository: project.repository().to_owned(),
+                                registration_fingerprint: project.registration_fingerprint().to_owned(),
+                                path: worktree.path().to_owned(),
+                                generation: worktree.generation().map(str::to_owned),
+                                session_name: worktree.session_name().to_owned(),
+                                tmux_socket_name: worktree.tmux_socket_name().map(str::to_owned),
+                            },
+                            host::KwtTmuxAttachMode::Protected => {
+                                AttachTarget::ProtectedWorktree {
+                                    repository: project.repository().to_owned(),
+                                    project_path: project.path().to_owned(),
+                                    registration_fingerprint: project
+                                        .registration_fingerprint()
+                                        .to_owned(),
+                                    path: worktree.path().to_owned(),
+                                    generation: worktree.generation().ok_or_else(|| {
+                                        WorkspaceError::new(
+                                            "protected worktree generation is unavailable; refresh KWT inventory",
+                                        )
+                                    })?.to_owned(),
+                                    session_name: worktree.session_name().to_owned(),
+                                    tmux_socket_name: worktree.tmux_socket_name().ok_or_else(|| {
+                                        WorkspaceError::new(
+                                            "protected worktree endpoint is unresolved; refresh KWT inventory",
+                                        )
+                                    })?.to_owned(),
+                                }
+                            }
+                        };
+                        (target, worktree.session_name().to_owned())
+                    } else if let Some(workspace) = host_item
+                        .directory_workspaces()
+                        .iter()
+                        .find(|workspace| {
+                            workspace.session_name() == selection.session()
+                                && workspace.tmux_socket_name() == selection.tmux_socket_name()
+                                && workspace.tmux_attach_mode() == mode
+                                && workspace.path() == selection.worktree_path().unwrap_or_default()
+                        })
+                    {
+                        if mode != host::KwtTmuxAttachMode::Direct {
+                            return Err(WorkspaceError::new(
+                                "directory workspace attachment mode is unsupported",
+                            ));
+                        }
+                        (
+                            AttachTarget::DirectoryWorkspace {
+                                path: workspace.path().to_owned(),
+                                session_name: workspace.session_name().to_owned(),
+                                tmux_socket_name: workspace.tmux_socket_name().map(str::to_owned),
+                            },
+                            workspace.session_name().to_owned(),
+                        )
+                    } else {
+                        return Err(WorkspaceError::new(
+                            "KWT workspace is not in the current inventory",
+                        ));
+                    }
+                } else {
+                    let session = context
+                        .snapshot
+                        .sessions()
+                        .iter()
+                        .find(|session| session.name() == selection.session())
+                        .ok_or_else(|| {
+                            WorkspaceError::new("session is not in the current inventory")
+                        })?;
+                    (
+                        AttachTarget::Tmux(session.identity().clone()),
+                        session.name().to_owned(),
+                    )
+                }
             }
             SessionKind::Herdr => {
                 let HerdrInventory::Available {
@@ -1910,6 +1997,19 @@ pub(crate) fn start_initial_kwt_refresh(scene: &Arc<Scene>) {
 }
 
 pub(crate) fn capture_kwt_removal_authority(scene: &Scene, capture: KwtRemovalCapture) {
+    if capture.tmux_attach_mode == host::KwtTmuxAttachMode::Protected
+        && capture.socket_name.is_none()
+    {
+        publish_kwt_removal_capture_failure(
+            scene,
+            capture.authority,
+            &capture.project_path,
+            &capture.worktree_path,
+            "the protected worktree endpoint is unresolved; refresh and review the removal again"
+                .to_owned(),
+        );
+        return;
+    }
     let cancellation = CancellationToken::new();
     let running = if let Some(socket_name) = capture.socket_name.as_deref() {
         capture.host.session_is_running_on_socket(
@@ -2003,6 +2103,7 @@ pub(crate) fn publish_captured_kwt_removal(
         generation: capture.generation,
         session_name: capture.session_name,
         socket_name: capture.socket_name,
+        tmux_attach_mode: capture.tmux_attach_mode,
         live_target,
     });
     // The capture this intent tracked has published; nothing is in flight.
@@ -2339,6 +2440,7 @@ pub(crate) fn run_kwt_worktree_operation(scene: &Arc<Scene>, task: &KwtWorktreeT
             generation,
             session_name,
             socket_name,
+            tmux_attach_mode,
             live_target,
             ..
         } => run_kwt_worktree_remove(
@@ -2348,6 +2450,7 @@ pub(crate) fn run_kwt_worktree_operation(scene: &Arc<Scene>, task: &KwtWorktreeT
             generation,
             session_name,
             socket_name.as_deref(),
+            *tmux_attach_mode,
             live_target.as_deref(),
         ),
     };
@@ -2512,6 +2615,10 @@ pub(crate) fn run_kwt_pull_request_import(
     KwtWorktreeOutcome::default()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the removal fence validates each captured identity component explicitly"
+)]
 pub(crate) fn run_kwt_worktree_remove(
     scene: &Arc<Scene>,
     task: &KwtWorktreeTask,
@@ -2519,6 +2626,7 @@ pub(crate) fn run_kwt_worktree_remove(
     generation: &str,
     session_name: &str,
     socket_name: Option<&str>,
+    tmux_attach_mode: host::KwtTmuxAttachMode,
     live_target: Option<&host::LiveSessionTarget>,
 ) -> KwtWorktreeOutcome {
     let _session_operation = scene
@@ -2526,9 +2634,14 @@ pub(crate) fn run_kwt_worktree_remove(
         .session_operations
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Err(error) =
-        preflight_kwt_worktree_remove(task, worktree_path, generation, session_name, socket_name)
-    {
+    if let Err(error) = preflight_kwt_worktree_remove(
+        task,
+        worktree_path,
+        generation,
+        session_name,
+        socket_name,
+        tmux_attach_mode,
+    ) {
         fail_kwt_worktree_remove(scene, task, error);
         return KwtWorktreeOutcome::default();
     }
@@ -7016,6 +7129,15 @@ pub(crate) fn attach_fresh<'scene>(
             );
             launch_fresh_worktree(scene, request, term, &fresh, &open, &cancellation)?
         }
+        AttachTarget::DirectoryWorkspace {
+            path,
+            session_name,
+            tmux_socket_name: _,
+        } => {
+            let cancellation = CancellationToken::new();
+            let open = host::KwtDirectoryWorkspaceOpen::new(path, session_name);
+            launch_fresh_directory_workspace(scene, request, term, &fresh, &open, &cancellation)?
+        }
         AttachTarget::ProtectedWorktree {
             repository,
             project_path,
@@ -7159,6 +7281,24 @@ pub(crate) fn attach_fresh_retained<'scene>(
                 &open,
                 &cancellation,
             )?;
+            (worker, snapshot, name, geometry)
+        }
+        AttachTarget::DirectoryWorkspace {
+            path,
+            session_name,
+            tmux_socket_name: _,
+        } => {
+            let cancellation = CancellationToken::new();
+            let open = host::KwtDirectoryWorkspaceOpen::new(path, session_name);
+            let (worker, snapshot, name, geometry, _actual_term) =
+                launch_fresh_directory_workspace(
+                    scene,
+                    &resolved_request,
+                    AttachTerm::Xterm,
+                    &fresh,
+                    &open,
+                    &cancellation,
+                )?;
             (worker, snapshot, name, geometry)
         }
         AttachTarget::ProtectedWorktree {
@@ -7398,6 +7538,41 @@ pub(crate) fn launch_fresh_worktree(
     }
 }
 
+pub(crate) fn launch_fresh_directory_workspace(
+    scene: &Scene,
+    request: &AttachRequest,
+    term: AttachTerm,
+    fresh: &HostSnapshot,
+    open: &host::KwtDirectoryWorkspaceOpen,
+    cancellation: &CancellationToken,
+) -> Result<
+    (
+        TerminalWorker,
+        HostSnapshot,
+        String,
+        TerminalGeometry,
+        AttachTerm,
+    ),
+    AttachFreshError,
+> {
+    match launch_fresh_directory_workspace_once(scene, request, term, fresh, open, cancellation) {
+        Ok((worker, snapshot, name, geometry)) => Ok((worker, snapshot, name, geometry, term)),
+        Err(WorktreeLaunchError::RetryWithXterm) if term == AttachTerm::Xterm256Color => {
+            let (worker, snapshot, name, geometry) = launch_fresh_directory_workspace_once(
+                scene,
+                request,
+                AttachTerm::Xterm,
+                fresh,
+                open,
+                cancellation,
+            )
+            .map_err(WorktreeLaunchError::into_attach_error)?;
+            Ok((worker, snapshot, name, geometry, AttachTerm::Xterm))
+        }
+        Err(error) => Err(error.into_attach_error()),
+    }
+}
+
 pub(crate) fn launch_fresh_protected_worktree(
     scene: &Scene,
     request: &AttachRequest,
@@ -7478,7 +7653,7 @@ pub(crate) fn launch_fresh_protected_worktree_once(
         || {
             request
                 .host
-                .kwt_protected_client_session_identity(
+                .kwt_named_client_session_identity(
                     fresh.endpoint(),
                     fresh.runtime(),
                     &readiness_path,
@@ -7529,12 +7704,81 @@ pub(crate) fn launch_fresh_worktree_once(
         .host
         .kwt_repair_or_open_plan(fresh.endpoint(), fresh.runtime(), open, term, cancellation)
         .map_err(|error| WorktreeLaunchError::Attach(kwt_attachment_failure(fresh, error)))?;
+    let socket_name = match &request.target {
+        AttachTarget::Worktree {
+            tmux_socket_name, ..
+        } => tmux_socket_name.as_deref(),
+        _ => None,
+    };
+    launch_fresh_direct_kwt_plan(
+        scene,
+        request,
+        term,
+        fresh,
+        &plan,
+        open.session_name(),
+        socket_name,
+        cancellation,
+    )
+}
+
+pub(crate) fn launch_fresh_directory_workspace_once(
+    scene: &Scene,
+    request: &AttachRequest,
+    term: AttachTerm,
+    fresh: &HostSnapshot,
+    open: &host::KwtDirectoryWorkspaceOpen,
+    cancellation: &CancellationToken,
+) -> Result<(TerminalWorker, HostSnapshot, String, TerminalGeometry), WorktreeLaunchError> {
+    let plan = request
+        .host
+        .kwt_directory_workspace_open_plan(
+            fresh.endpoint(),
+            fresh.runtime(),
+            open,
+            term,
+            cancellation,
+        )
+        .map_err(|error| WorktreeLaunchError::Attach(kwt_attachment_failure(fresh, error)))?;
+    let socket_name = match &request.target {
+        AttachTarget::DirectoryWorkspace {
+            tmux_socket_name, ..
+        } => tmux_socket_name.as_deref(),
+        _ => None,
+    };
+    launch_fresh_direct_kwt_plan(
+        scene,
+        request,
+        term,
+        fresh,
+        &plan,
+        open.session_name(),
+        socket_name,
+        cancellation,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one launch owns terminal startup, readiness, and exact endpoint validation"
+)]
+fn launch_fresh_direct_kwt_plan(
+    scene: &Scene,
+    request: &AttachRequest,
+    term: AttachTerm,
+    fresh: &HostSnapshot,
+    plan: &session::RepairOrOpenPlan,
+    session_name: &str,
+    socket_name: Option<&str>,
+    cancellation: &CancellationToken,
+) -> Result<(TerminalWorker, HostSnapshot, String, TerminalGeometry), WorktreeLaunchError> {
     let geometry = *scene
         .terminal_geometry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let worker = TerminalWorker::repair_or_open_with_metadata(
-        &plan,
+        plan,
         geometry.grid,
         geometry.sequence,
         geometry.pixels,
@@ -7558,13 +7802,25 @@ pub(crate) fn launch_fresh_worktree_once(
                 .map_err(|error| WorkspaceError::new(error.to_string()))
         },
         || {
-            request
-                .host
-                .kwt_client_session_identity(
-                    fresh.endpoint(),
-                    fresh.runtime(),
-                    &readiness_path,
-                    cancellation,
+            socket_name
+                .map_or_else(
+                    || {
+                        request.host.kwt_client_session_identity(
+                            fresh.endpoint(),
+                            fresh.runtime(),
+                            &readiness_path,
+                            cancellation,
+                        )
+                    },
+                    |socket_name| {
+                        request.host.kwt_named_client_session_identity(
+                            fresh.endpoint(),
+                            fresh.runtime(),
+                            &readiness_path,
+                            socket_name,
+                            cancellation,
+                        )
+                    },
                 )
                 .map_err(|error| WorkspaceError::new(error.to_string()))
         },
@@ -7597,14 +7853,29 @@ pub(crate) fn launch_fresh_worktree_once(
             "WSL changed while opening the worktree session",
         )));
     }
-    let identity_matches = discovered.sessions().iter().any(|session| {
-        session.name() == open.session_name() && session.identity() == &client_identity
-    });
+    let identity_matches = if let Some(socket_name) = socket_name {
+        request
+            .host
+            .capture_live_session_on_socket(
+                fresh.endpoint(),
+                fresh.runtime(),
+                socket_name,
+                session_name,
+                cancellation,
+            )
+            .map(|target| target.identity() == &client_identity)
+            .map_err(|error| WorktreeLaunchError::Attach(kwt_attachment_failure(fresh, error)))?
+    } else {
+        discovered
+            .sessions()
+            .iter()
+            .any(|session| session.name() == session_name && session.identity() == &client_identity)
+    };
     if !identity_matches {
         drop(worker);
         return Err(WorktreeLaunchError::Attach(kwt_attachment_failure(
             fresh,
-            "KWT attached its client to a session that did not match the worktree inventory",
+            "KWT attached its client to a session that did not match workspace inventory",
         )));
     }
     Ok((worker, discovered, plan.target_name().to_owned(), geometry))

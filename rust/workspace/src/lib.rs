@@ -2723,6 +2723,14 @@ fn attach_target_matches_killed_tmux(
             tmux_socket_name.as_deref() == socket_name
                 && name.is_some_and(|name| session_name == name)
         }
+        AttachTarget::DirectoryWorkspace {
+            session_name,
+            tmux_socket_name,
+            ..
+        } => {
+            tmux_socket_name.as_deref() == socket_name
+                && name.is_some_and(|name| session_name == name)
+        }
         AttachTarget::ProtectedWorktree {
             session_name,
             tmux_socket_name,
@@ -2772,6 +2780,11 @@ enum AttachTarget {
         session_name: String,
         tmux_socket_name: Option<String>,
     },
+    DirectoryWorkspace {
+        path: String,
+        session_name: String,
+        tmux_socket_name: Option<String>,
+    },
     ProtectedWorktree {
         repository: String,
         project_path: String,
@@ -2810,9 +2823,10 @@ impl AttachTarget {
 
     const fn kind(&self) -> SessionKind {
         match self {
-            Self::Tmux(_) | Self::Worktree { .. } | Self::ProtectedWorktree { .. } => {
-                SessionKind::Tmux
-            }
+            Self::Tmux(_)
+            | Self::Worktree { .. }
+            | Self::DirectoryWorkspace { .. }
+            | Self::ProtectedWorktree { .. } => SessionKind::Tmux,
             Self::Herdr { .. } => SessionKind::Herdr,
             Self::Zellij { .. } => SessionKind::Zellij,
         }
@@ -3052,6 +3066,22 @@ impl AttachRequest {
                 tmux_socket_name.clone(),
                 path,
                 generation.clone(),
+            );
+        }
+        if let AttachTarget::DirectoryWorkspace {
+            path,
+            tmux_socket_name,
+            ..
+        } = &self.target
+        {
+            return SessionSelection::kwt_workspace(
+                &self.host_id,
+                self.endpoint.distro(),
+                &self.name,
+                host::KwtTmuxAttachMode::Direct,
+                tmux_socket_name.clone(),
+                path,
+                None,
             );
         }
         match self.target.kind() {
@@ -3506,6 +3536,7 @@ fn refreshed_session_name(
             .find(|session| session.identity() == identity)
             .map(|session| session.name().to_owned()),
         AttachTarget::Worktree { session_name, .. }
+        | AttachTarget::DirectoryWorkspace { session_name, .. }
         | AttachTarget::ProtectedWorktree { session_name, .. } => Some(session_name.clone()),
         AttachTarget::Herdr {
             executable,
@@ -5167,6 +5198,7 @@ impl Workspace {
         generation: &str,
         session_name: &str,
         tmux_socket_name: Option<&str>,
+        tmux_attach_mode: host::KwtTmuxAttachMode,
     ) -> Result<u64, WorkspaceError> {
         // Same closed-scene fence as the other destructive confirmations,
         // held from authority creation through the identity-query
@@ -5177,18 +5209,20 @@ impl Workspace {
                 "Refresh KWT inventory before removing this worktree.",
             ));
         }
-        let (host, resolved_endpoint, runtime, socket_name) = capture_kwt_worktree_removal_context(
-            &self.scene.runtime,
-            host_id,
-            endpoint,
-            repository,
-            project_path,
-            registration_fingerprint,
-            worktree_path,
-            generation,
-            session_name,
-            tmux_socket_name,
-        )?;
+        let (host, resolved_endpoint, runtime, socket_name, resolved_attach_mode) =
+            capture_kwt_worktree_removal_context(
+                &self.scene.runtime,
+                host_id,
+                endpoint,
+                repository,
+                project_path,
+                registration_fingerprint,
+                worktree_path,
+                generation,
+                session_name,
+                tmux_socket_name,
+                tmux_attach_mode,
+            )?;
         let mut pending = self
             .scene
             .pending_kwt_removal
@@ -5231,6 +5265,7 @@ impl Workspace {
             generation: generation.to_owned(),
             session_name: session_name.to_owned(),
             socket_name,
+            tmux_attach_mode: resolved_attach_mode,
         };
         let scene = Arc::clone(&self.scene);
         self.scene
@@ -5346,6 +5381,7 @@ impl Workspace {
                 generation: generation.to_owned(),
                 session_name: session_name.to_owned(),
                 socket_name: pending.socket_name.clone(),
+                tmux_attach_mode: pending.tmux_attach_mode,
                 live_target: pending.live_target.clone(),
                 operation_id: authority,
             },
@@ -8488,6 +8524,7 @@ enum KwtWorktreeOperation {
         generation: String,
         session_name: String,
         socket_name: Option<String>,
+        tmux_attach_mode: host::KwtTmuxAttachMode,
         live_target: Option<Arc<host::LiveSessionTarget>>,
         operation_id: u64,
     },
@@ -8535,6 +8572,7 @@ struct PendingKwtRemoval {
     generation: String,
     session_name: String,
     socket_name: Option<String>,
+    tmux_attach_mode: host::KwtTmuxAttachMode,
     live_target: Option<Arc<host::LiveSessionTarget>>,
 }
 
@@ -8550,6 +8588,7 @@ struct KwtRemovalCapture {
     generation: String,
     session_name: String,
     socket_name: Option<String>,
+    tmux_attach_mode: host::KwtTmuxAttachMode,
 }
 
 #[derive(Clone)]
@@ -8589,6 +8628,7 @@ fn validate_kwt_worktree_operation(
         generation,
         session_name,
         socket_name,
+        tmux_attach_mode,
         ..
     } = operation
     else {
@@ -8602,6 +8642,7 @@ fn validate_kwt_worktree_operation(
                 && worktree.generation.as_deref() == Some(generation)
                 && worktree.session_name == *session_name
                 && worktree.tmux_socket_name.as_ref() == socket_name.as_ref()
+                && worktree.tmux_attach_mode == *tmux_attach_mode
         })
         .ok_or_else(|| {
             WorkspaceError::new("the selected worktree changed; refresh and choose it again")
@@ -8659,7 +8700,14 @@ fn preflight_kwt_worktree_remove(
     generation: &str,
     session_name: &str,
     socket_name: Option<&str>,
+    tmux_attach_mode: host::KwtTmuxAttachMode,
 ) -> Result<(), String> {
+    if tmux_attach_mode == host::KwtTmuxAttachMode::Protected && socket_name.is_none() {
+        return Err(
+            "the protected worktree endpoint is unresolved; refresh and review the removal again"
+                .to_owned(),
+        );
+    }
     let inventory = task
         .host
         .discover_kwt(&task.endpoint, &task.runtime, &task.cancellation)
@@ -8675,6 +8723,7 @@ fn preflight_kwt_worktree_remove(
                     && worktree.generation() == Some(generation)
                     && worktree.session_name() == session_name
                     && worktree.tmux_socket_name() == socket_name
+                    && worktree.tmux_attach_mode() == tmux_attach_mode
                     && !worktree.is_main()
             })
         })?
