@@ -606,9 +606,9 @@ final class WorkspaceSceneModel: ObservableObject {
     private var pendingRestoration: WorkspaceWindowState?
     private var pendingRestorationLaunchIntent:
         WorkspaceWindowLaunchIntent?
-    private var protectedRestorationProbeTask: Task<Void, Never>?
-    private var protectedRestorationProbeID: UUID?
-    private var protectedRestorationRefreshPending = false
+    private var exactTmuxRestorationProbeTask: Task<Void, Never>?
+    private var exactTmuxRestorationProbeID: UUID?
+    private var exactTmuxRestorationRefreshPending = false
     private var herdrRestorationValidationTask: Task<Void, Never>?
     private var herdrRestorationValidationID: UUID?
     private var zellijRestorationValidationTask: Task<Void, Never>?
@@ -1949,10 +1949,10 @@ final class WorkspaceSceneModel: ObservableObject {
         pendingRestorationLaunchIntent = nil
         isWorkspaceRestorationPending = false
         suppressesAutomaticWorktreeSessionOpen = false
-        protectedRestorationProbeTask?.cancel()
-        protectedRestorationProbeTask = nil
-        protectedRestorationProbeID = nil
-        protectedRestorationRefreshPending = false
+        exactTmuxRestorationProbeTask?.cancel()
+        exactTmuxRestorationProbeTask = nil
+        exactTmuxRestorationProbeID = nil
+        exactTmuxRestorationRefreshPending = false
         herdrRestorationValidationTask?.cancel()
         herdrRestorationValidationTask = nil
         herdrRestorationValidationID = nil
@@ -2037,8 +2037,8 @@ final class WorkspaceSceneModel: ObservableObject {
 
     private func attemptPendingRestoration() {
         guard let pendingRestoration else { return }
-        if protectedRestorationProbeTask != nil {
-            protectedRestorationRefreshPending = true
+        if exactTmuxRestorationProbeTask != nil {
+            exactTmuxRestorationRefreshPending = true
             return
         }
         guard herdrRestorationValidationTask == nil,
@@ -2089,8 +2089,8 @@ final class WorkspaceSceneModel: ObservableObject {
             self.pendingRestoration = nil
             pendingRestorationLaunchIntent = nil
             isWorkspaceRestorationPending = false
-        case let .needsProtectedProbe(resolvedSelection, tmuxSelection):
-            beginProtectedRestorationProbe(
+        case let .needsExactTmuxProbe(resolvedSelection, tmuxSelection):
+            beginExactTmuxRestorationProbe(
                 selection: resolvedSelection,
                 tmuxSelection: tmuxSelection,
                 expectedState: pendingRestoration
@@ -2366,22 +2366,22 @@ final class WorkspaceSceneModel: ObservableObject {
         scheduleZellijSessionDiscovery()
     }
 
-    private func beginProtectedRestorationProbe(
+    private func beginExactTmuxRestorationProbe(
         selection resolvedSelection: WorkspaceSelection,
         tmuxSelection: WorkspaceTmuxSessionSelection,
         expectedState: WorkspaceWindowState
     ) {
-        guard protectedRestorationProbeTask == nil,
+        guard exactTmuxRestorationProbeTask == nil,
               let hostSummary = snapshot.host(id: tmuxSelection.hostID),
               let host = CommandHostResolver.resolve(hostSummary)
         else { return }
         let probeID = UUID()
-        protectedRestorationProbeID = probeID
-        protectedRestorationProbeTask = Task { [weak self] in
+        exactTmuxRestorationProbeID = probeID
+        exactTmuxRestorationProbeTask = Task { [weak self] in
             defer {
-                if self?.protectedRestorationProbeID == probeID {
-                    self?.protectedRestorationProbeTask = nil
-                    self?.protectedRestorationProbeID = nil
+                if self?.exactTmuxRestorationProbeID == probeID {
+                    self?.exactTmuxRestorationProbeTask = nil
+                    self?.exactTmuxRestorationProbeID = nil
                 }
             }
             do {
@@ -2390,18 +2390,18 @@ final class WorkspaceSceneModel: ObservableObject {
                     host
                 )
             } catch {
-                self?.retryProtectedRestorationAfterProbeCleanupIfNeeded(
+                self?.retryExactTmuxRestorationAfterProbeCleanupIfNeeded(
                     probeID
                 )
                 return
             }
             guard !Task.isCancelled,
                   let self,
-                  protectedRestorationProbeID == probeID else {
+                  exactTmuxRestorationProbeID == probeID else {
                 return
             }
             guard pendingRestoration == expectedState,
-                  case let .needsProtectedProbe(
+                  case let .needsExactTmuxProbe(
                       currentSelection,
                       currentTmuxSelection
                   ) = WorkspaceWindowRestorationResolver.resolve(
@@ -2415,16 +2415,16 @@ final class WorkspaceSceneModel: ObservableObject {
                       currentHostSummary
                   )
             else {
-                retryProtectedRestorationAfterProbeCleanupIfNeeded(probeID)
+                retryExactTmuxRestorationAfterProbeCleanupIfNeeded(probeID)
                 return
             }
             guard currentSelection == resolvedSelection,
                   currentTmuxSelection == tmuxSelection,
                   currentHost == host else {
-                retryProtectedRestorationAfterProbeCleanupIfNeeded(probeID)
+                retryExactTmuxRestorationAfterProbeCleanupIfNeeded(probeID)
                 return
             }
-            protectedRestorationRefreshPending = false
+            exactTmuxRestorationRefreshPending = false
             applyRestoredSelection(resolvedSelection)
             _ = presentTmuxSession(
                 tmuxSelection,
@@ -2437,12 +2437,12 @@ final class WorkspaceSceneModel: ObservableObject {
         }
     }
 
-    private func retryProtectedRestorationAfterProbeCleanupIfNeeded(
+    private func retryExactTmuxRestorationAfterProbeCleanupIfNeeded(
         _ probeID: UUID
     ) {
-        guard protectedRestorationProbeID == probeID,
-              protectedRestorationRefreshPending else { return }
-        protectedRestorationRefreshPending = false
+        guard exactTmuxRestorationProbeID == probeID,
+              exactTmuxRestorationRefreshPending else { return }
+        exactTmuxRestorationRefreshPending = false
         Task { @MainActor [weak self] in
             await Task.yield()
             self?.attemptPendingRestoration()
@@ -2684,6 +2684,7 @@ final class WorkspaceSceneModel: ObservableObject {
             for: worktree
         ) {
             if !refreshSessionIdentity,
+               session.socketName == nil,
                WorkspaceSidebarModel.canRequestKill(
                    session,
                    in: snapshot,
@@ -7643,6 +7644,7 @@ final class WorkspaceSceneModel: ObservableObject {
             $0.hostID == hostID
                 && !$0.isStale
                 && $0.tmuxSocketName == nil
+                && $0.tmuxAttachMode == .direct
                 && $0.tmuxSessionName == name
         }),
             let selection = WorkspaceSidebarModel.tmuxSessionSelection(
@@ -7651,7 +7653,10 @@ final class WorkspaceSceneModel: ObservableObject {
             return selection
         }
         if let workspace = snapshot.directoryWorkspaces.first(where: {
-            $0.hostID == hostID && $0.tmuxSessionName == name
+            $0.hostID == hostID
+                && $0.tmuxSocketName == nil
+                && $0.tmuxAttachMode == .direct
+                && $0.tmuxSessionName == name
         }) {
             return WorkspaceSidebarModel.tmuxSessionSelection(for: workspace)
         }
@@ -9196,6 +9201,9 @@ final class WorkspaceSceneModel: ObservableObject {
            WorktreeGeneration.isCanonical(generation) {
             selection.worktreeGeneration = generation
         }
+        guard selection.tmuxAttachMode != .protected
+            || selection.socketName != nil
+        else { return nil }
         guard !worktreeRemovalIsPending(for: selection) else { return nil }
         let effectiveLaunchMode: TmuxAttachmentLaunchMode =
             (selection.tmuxAttachMode == .protected
@@ -9299,7 +9307,8 @@ final class WorkspaceSceneModel: ObservableObject {
         }
         let knownSessions = tmuxSessionsByHost[selection.hostID]
             ?? host.tmuxSessions
-        let sessionIsDiscovered = selection.socketName == nil
+        let sessionIsDiscovered = selection.tmuxAttachMode != .protected
+            && selection.socketName == nil
             && knownSessions.contains { $0.name == selection.name }
         let managedKwtUnavailable = host.remoteDiagnostics.contains {
             $0.code == .missingKwt
@@ -10374,6 +10383,7 @@ final class WorkspaceSceneModel: ObservableObject {
         )
         guard discoveredIdentity != nil
             || isConnectedActiveTmuxSession(selection)
+            || hasAuthoritativeNamedTmuxEndpoint(selection)
         else {
             throw TmuxSessionKillError.sessionNotRunning(
                 host: currentHost.displayName,
@@ -10394,6 +10404,35 @@ final class WorkspaceSceneModel: ObservableObject {
             sessionCreatedAt: review.identity.createdAt,
             routeIdentity: review.routeIdentity
         )
+    }
+
+    private func hasAuthoritativeNamedTmuxEndpoint(
+        _ selection: WorkspaceTmuxSessionSelection
+    ) -> Bool {
+        guard selection.tmuxAttachMode == .direct,
+              selection.socketName != nil
+        else { return false }
+        if let worktreeID = selection.worktreeID,
+           let worktree = snapshot.worktree(id: worktreeID) {
+            return !worktree.isStale
+                && worktree.hostID == selection.hostID
+                && worktree.tmuxSessionName == selection.name
+                && worktree.tmuxSocketName == selection.socketName
+                && worktree.tmuxAttachMode == selection.tmuxAttachMode
+                && worktree.path == selection.workspacePath
+                && worktree.generation == selection.worktreeGeneration
+        }
+        if let directoryWorkspaceID = selection.directoryWorkspaceID,
+           let workspace = snapshot.directoryWorkspace(
+               id: directoryWorkspaceID
+           ) {
+            return workspace.hostID == selection.hostID
+                && workspace.tmuxSessionName == selection.name
+                && workspace.tmuxSocketName == selection.socketName
+                && workspace.tmuxAttachMode == selection.tmuxAttachMode
+                && workspace.sessionLive
+        }
+        return false
     }
 
     func killTmuxSession(
@@ -10528,7 +10567,8 @@ final class WorkspaceSceneModel: ObservableObject {
         _ selection: WorkspaceTmuxSessionSelection,
         hostSummary: HostSummary
     ) -> TmuxSessionIdentity? {
-        guard selection.socketName == nil,
+        guard selection.tmuxAttachMode != .protected,
+              selection.socketName == nil,
               let summary = hostSummary.tmuxSessions.first(where: {
                   $0.name == selection.name
               })
@@ -11777,6 +11817,9 @@ final class WorkspaceSceneModel: ObservableObject {
         for presentation: RetainedTmuxPresentation,
         context: TmuxReconnectContext
     ) async -> TmuxSessionProbeOutcome {
+        guard context.selection.tmuxAttachMode != .protected
+            || context.selection.socketName != nil
+        else { return .failure(.sessionContextUnavailable) }
         if context.selection.socketName == nil {
             let observationSequence = beginTmuxDiscoveryObservation(
                 hostID: context.selection.hostID
@@ -12018,7 +12061,8 @@ final class WorkspaceSceneModel: ObservableObject {
         }
         let knownSessions = tmuxSessionsByHost[selection.hostID]
             ?? host.tmuxSessions
-        let sessionIsDiscovered = selection.socketName == nil
+        let sessionIsDiscovered = selection.tmuxAttachMode != .protected
+            && selection.socketName == nil
             && knownSessions.contains { $0.name == selection.name }
         let managedKwtUnavailable = host.remoteDiagnostics.contains {
             $0.code == .missingKwt

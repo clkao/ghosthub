@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use config::{ApplicationConfig, Roots, SshHostSettings, TerminalAppearance};
 pub use config::{CursorStyle, TerminalTheme};
+pub use host::KwtTmuxAttachMode;
 use host::{
     AdmissionAttacher, AttachTerm, CancellationToken, CommandRunner, HerdrInventory, HostError,
     HostSnapshot, KwtInventory, KwtPullRequestImportRequest, KwtSshExecutable, LiveSessionTarget,
@@ -54,12 +55,11 @@ use runtime::{
     reconcile_herdr_lifecycle_fences, refresh_is_in_flight, register_remote_attachment,
     register_remote_constructive, register_scene, release_zellij_kill,
     remember_pending_kwt_creation, remote_constructive_is_current, remote_host_for_connection,
-    remove_killed_zellij_session, require_current_protected_selection,
-    require_host_session_actions, reserve_constructive_inventory, reserve_refresh,
-    reserve_zellij_kill, scene_by_id, set_herdr_inventory, set_remote_herdr_launch_pending,
-    set_remote_host_snapshot, set_remote_host_state, set_zellij_inventory,
-    settle_remote_constructive_task, unregister_scene, with_current_remote_constructive,
-    zellij_kill_is_current,
+    remove_killed_zellij_session, require_current_kwt_selection, require_host_session_actions,
+    reserve_constructive_inventory, reserve_refresh, reserve_zellij_kill, scene_by_id,
+    set_herdr_inventory, set_remote_herdr_launch_pending, set_remote_host_snapshot,
+    set_remote_host_state, set_zellij_inventory, settle_remote_constructive_task, unregister_scene,
+    with_current_remote_constructive, zellij_kill_is_current,
 };
 use scene::{
     NavigationFence, Scene, activate_retained_presentation, attach_scene, begin_refresh,
@@ -293,6 +293,7 @@ pub struct SessionSelection {
     session: String,
     kind: SessionKind,
     tmux_socket_name: Option<String>,
+    tmux_attach_mode: Option<host::KwtTmuxAttachMode>,
     worktree_path: Option<String>,
     worktree_generation: Option<String>,
 }
@@ -330,28 +331,31 @@ impl SessionSelection {
             session: session.into(),
             kind: SessionKind::Tmux,
             tmux_socket_name: None,
+            tmux_attach_mode: None,
             worktree_path: None,
             worktree_generation: None,
         }
     }
 
     #[must_use]
-    pub fn protected_worktree(
+    pub fn kwt_workspace(
         host_id: impl Into<String>,
         endpoint: impl Into<String>,
         session: impl Into<String>,
-        socket_name: impl Into<String>,
+        tmux_attach_mode: host::KwtTmuxAttachMode,
+        socket_name: Option<String>,
         path: impl Into<String>,
-        generation: impl Into<String>,
+        generation: Option<String>,
     ) -> Self {
         Self {
             host_id: host_id.into(),
             endpoint: endpoint.into(),
             session: session.into(),
             kind: SessionKind::Tmux,
-            tmux_socket_name: Some(socket_name.into()),
+            tmux_socket_name: socket_name,
+            tmux_attach_mode: Some(tmux_attach_mode),
             worktree_path: Some(path.into()),
-            worktree_generation: Some(generation.into()),
+            worktree_generation: generation,
         }
     }
 
@@ -367,6 +371,7 @@ impl SessionSelection {
             session: session.into(),
             kind: SessionKind::Herdr,
             tmux_socket_name: None,
+            tmux_attach_mode: None,
             worktree_path: None,
             worktree_generation: None,
         }
@@ -384,6 +389,7 @@ impl SessionSelection {
             session: session.into(),
             kind: SessionKind::Zellij,
             tmux_socket_name: None,
+            tmux_attach_mode: None,
             worktree_path: None,
             worktree_generation: None,
         }
@@ -412,6 +418,11 @@ impl SessionSelection {
     #[must_use]
     pub fn tmux_socket_name(&self) -> Option<&str> {
         self.tmux_socket_name.as_deref()
+    }
+
+    #[must_use]
+    pub const fn tmux_attach_mode(&self) -> Option<host::KwtTmuxAttachMode> {
+        self.tmux_attach_mode
     }
 
     #[must_use]
@@ -558,6 +569,7 @@ pub struct WorktreeItem {
     generation: Option<String>,
     session_name: String,
     tmux_socket_name: Option<String>,
+    tmux_attach_mode: host::KwtTmuxAttachMode,
     session_available: bool,
 }
 
@@ -569,9 +581,10 @@ impl WorktreeItem {
         is_main: bool,
         generation: Option<String>,
         session_name: impl Into<String>,
-        tmux_socket_name: Option<String>,
+        tmux_endpoint: (Option<String>, host::KwtTmuxAttachMode),
         session_available: bool,
     ) -> Self {
+        let (tmux_socket_name, tmux_attach_mode) = tmux_endpoint;
         Self {
             path: path.into(),
             branch: branch.into(),
@@ -579,6 +592,7 @@ impl WorktreeItem {
             generation,
             session_name: session_name.into(),
             tmux_socket_name,
+            tmux_attach_mode,
             session_available,
         }
     }
@@ -614,6 +628,11 @@ impl WorktreeItem {
     }
 
     #[must_use]
+    pub const fn tmux_attach_mode(&self) -> host::KwtTmuxAttachMode {
+        self.tmux_attach_mode
+    }
+
+    #[must_use]
     pub const fn session_available(&self) -> bool {
         self.session_available
     }
@@ -624,6 +643,8 @@ pub struct DirectoryWorkspaceItem {
     name: String,
     path: String,
     session_name: String,
+    tmux_socket_name: Option<String>,
+    tmux_attach_mode: host::KwtTmuxAttachMode,
     session_available: bool,
 }
 
@@ -633,12 +654,16 @@ impl DirectoryWorkspaceItem {
         name: impl Into<String>,
         path: impl Into<String>,
         session_name: impl Into<String>,
+        tmux_endpoint: (Option<String>, host::KwtTmuxAttachMode),
         session_available: bool,
     ) -> Self {
+        let (tmux_socket_name, tmux_attach_mode) = tmux_endpoint;
         Self {
             name: name.into(),
             path: path.into(),
             session_name: session_name.into(),
+            tmux_socket_name,
+            tmux_attach_mode,
             session_available,
         }
     }
@@ -656,6 +681,16 @@ impl DirectoryWorkspaceItem {
     #[must_use]
     pub fn session_name(&self) -> &str {
         &self.session_name
+    }
+
+    #[must_use]
+    pub fn tmux_socket_name(&self) -> Option<&str> {
+        self.tmux_socket_name.as_deref()
+    }
+
+    #[must_use]
+    pub const fn tmux_attach_mode(&self) -> host::KwtTmuxAttachMode {
+        self.tmux_attach_mode
     }
 
     #[must_use]
@@ -974,34 +1009,42 @@ impl HostItem {
     pub fn kwt_owns_default_tmux_session(&self, name: &str) -> bool {
         self.projects.iter().any(|project| {
             project.worktrees.iter().any(|worktree| {
-                worktree.tmux_socket_name.is_none() && worktree.session_name == name
+                worktree.tmux_attach_mode == host::KwtTmuxAttachMode::Direct
+                    && worktree.tmux_socket_name.is_none()
+                    && worktree.session_name == name
             })
-        }) || self
-            .directory_workspaces
-            .iter()
-            .any(|workspace| workspace.session_name == name)
+        }) || self.directory_workspaces.iter().any(|workspace| {
+            workspace.tmux_attach_mode == host::KwtTmuxAttachMode::Direct
+                && workspace.tmux_socket_name.is_none()
+                && workspace.session_name == name
+        })
     }
 
     #[must_use]
-    pub fn kwt_owns_protected_presentation(&self, selection: &SessionSelection) -> bool {
-        let (Some(socket_name), Some(worktree_path), Some(generation)) = (
-            selection.tmux_socket_name(),
-            selection.worktree_path(),
-            selection.worktree_generation(),
-        ) else {
+    pub fn kwt_owns_workspace_presentation(&self, selection: &SessionSelection) -> bool {
+        let (Some(mode), Some(worktree_path)) =
+            (selection.tmux_attach_mode(), selection.worktree_path())
+        else {
             return false;
         };
         selection.kind() == SessionKind::Tmux
             && selection.host_id() == self.id
             && selection.endpoint() == self.endpoint
-            && self.projects.iter().any(|project| {
+            && (self.projects.iter().any(|project| {
                 project.worktrees.iter().any(|worktree| {
                     worktree.session_name == selection.session()
-                        && worktree.tmux_socket_name.as_deref() == Some(socket_name)
+                        && worktree.tmux_socket_name.as_deref() == selection.tmux_socket_name()
+                        && worktree.tmux_attach_mode == mode
                         && worktree.path == worktree_path
-                        && worktree.generation.as_deref() == Some(generation)
+                        && worktree.generation.as_deref() == selection.worktree_generation()
                 })
-            })
+            }) || self.directory_workspaces.iter().any(|workspace| {
+                workspace.session_name == selection.session()
+                    && workspace.tmux_socket_name.as_deref() == selection.tmux_socket_name()
+                    && workspace.tmux_attach_mode == mode
+                    && workspace.path == worktree_path
+                    && selection.worktree_generation().is_none()
+            }))
     }
 }
 
@@ -1444,6 +1487,7 @@ pub struct KwtWorktreeTarget {
     generation: Option<String>,
     session_name: String,
     tmux_socket_name: Option<String>,
+    tmux_attach_mode: host::KwtTmuxAttachMode,
 }
 
 impl KwtWorktreeTarget {
@@ -1482,6 +1526,10 @@ impl KwtWorktreeTarget {
     #[must_use]
     pub fn tmux_socket_name(&self) -> Option<&str> {
         self.tmux_socket_name.as_deref()
+    }
+    #[must_use]
+    pub const fn tmux_attach_mode(&self) -> host::KwtTmuxAttachMode {
+        self.tmux_attach_mode
     }
 }
 
@@ -2605,7 +2653,13 @@ fn normalize_attached_worktree_target(
     snapshot: &HostSnapshot,
     attached_name: &str,
 ) -> bool {
-    if !matches!(active.request.target, AttachTarget::Worktree { .. }) {
+    if !matches!(
+        active.request.target,
+        AttachTarget::Worktree {
+            tmux_socket_name: None,
+            ..
+        }
+    ) {
         return false;
     }
     let Some(identity) = snapshot
@@ -2630,7 +2684,12 @@ fn worktree_tmux_presentation_key(
     request: &AttachRequest,
     snapshot: &HostSnapshot,
 ) -> Option<PresentationKey> {
-    let AttachTarget::Worktree { session_name, .. } = &request.target else {
+    let AttachTarget::Worktree {
+        session_name,
+        tmux_socket_name: None,
+        ..
+    } = &request.target
+    else {
         return None;
     };
     let identity = snapshot
@@ -2656,8 +2715,13 @@ fn attach_target_matches_killed_tmux(
 ) -> bool {
     match target {
         AttachTarget::Tmux(target_identity) => target_identity == identity,
-        AttachTarget::Worktree { session_name, .. } => {
-            socket_name.is_none() && name.is_some_and(|name| session_name == name)
+        AttachTarget::Worktree {
+            session_name,
+            tmux_socket_name,
+            ..
+        } => {
+            tmux_socket_name.as_deref() == socket_name
+                && name.is_some_and(|name| session_name == name)
         }
         AttachTarget::ProtectedWorktree {
             session_name,
@@ -2706,6 +2770,7 @@ enum AttachTarget {
         path: String,
         generation: Option<String>,
         session_name: String,
+        tmux_socket_name: Option<String>,
     },
     ProtectedWorktree {
         repository: String,
@@ -2962,13 +3027,31 @@ impl AttachRequest {
             ..
         } = &self.target
         {
-            return SessionSelection::protected_worktree(
+            return SessionSelection::kwt_workspace(
                 &self.host_id,
                 self.endpoint.distro(),
                 &self.name,
-                tmux_socket_name,
+                host::KwtTmuxAttachMode::Protected,
+                Some(tmux_socket_name.clone()),
                 path,
-                generation,
+                Some(generation.clone()),
+            );
+        }
+        if let AttachTarget::Worktree {
+            path,
+            generation,
+            tmux_socket_name,
+            ..
+        } = &self.target
+        {
+            return SessionSelection::kwt_workspace(
+                &self.host_id,
+                self.endpoint.distro(),
+                &self.name,
+                host::KwtTmuxAttachMode::Direct,
+                tmux_socket_name.clone(),
+                path,
+                generation.clone(),
             );
         }
         match self.target.kind() {
@@ -6048,6 +6131,7 @@ impl Workspace {
         generation: Option<&str>,
         session_name: &str,
         tmux_socket_name: Option<&str>,
+        tmux_attach_mode: host::KwtTmuxAttachMode,
     ) -> Result<(), WorkspaceError> {
         let _snapshot_write = begin_snapshot_write(&self.scene.runtime);
         let _navigation = lock_live_navigation(&self.scene)?;
@@ -6062,6 +6146,7 @@ impl Workspace {
             generation,
             session_name,
             tmux_socket_name,
+            tmux_attach_mode,
         )?;
         let worktree_key = request.presentation_key();
         let equivalent_tmux_key = equivalent_tmux_presentation_key(&self.scene.runtime, &request);
@@ -8694,6 +8779,7 @@ fn pending_kwt_creation_target(
         generation: worktree.generation().map(str::to_owned),
         session_name: worktree.session_name().to_owned(),
         tmux_socket_name: worktree.tmux_socket_name().map(str::to_owned),
+        tmux_attach_mode: worktree.tmux_attach_mode(),
     })
 }
 
@@ -9195,6 +9281,7 @@ fn validate_protected_worktree_inventory(
                     && worktree.generation() == Some(generation)
                     && worktree.session_name() == session_name
                     && worktree.tmux_socket_name() == Some(tmux_socket_name)
+                    && worktree.tmux_attach_mode() == host::KwtTmuxAttachMode::Protected
             })
     });
     if exact {
@@ -9525,12 +9612,18 @@ fn reconcile_kwt_session_availability(host: &mut HostItem) {
         .collect::<std::collections::HashSet<_>>();
     for project in &mut host.projects {
         for worktree in &mut project.worktrees {
-            worktree.session_available = worktree.tmux_socket_name.is_none()
+            worktree.session_available = worktree.tmux_attach_mode
+                == host::KwtTmuxAttachMode::Direct
+                && worktree.tmux_socket_name.is_none()
                 && session_names.contains(worktree.session_name.as_str());
         }
     }
     for workspace in &mut host.directory_workspaces {
-        workspace.session_available = session_names.contains(workspace.session_name.as_str());
+        if workspace.tmux_attach_mode == host::KwtTmuxAttachMode::Direct
+            && workspace.tmux_socket_name.is_none()
+        {
+            workspace.session_available = session_names.contains(workspace.session_name.as_str());
+        }
     }
 }
 

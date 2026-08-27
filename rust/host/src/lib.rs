@@ -24,8 +24,8 @@ mod zellij;
 pub use kwt::{
     KwtBranchCandidate, KwtBundle, KwtDirectoryWorkspace, KwtInventory, KwtProject,
     KwtProjectInventory, KwtProtectedWorktreeOpen, KwtPullRequest, KwtPullRequestImport,
-    KwtPullRequestImportRequest, KwtWorktree, KwtWorktreeCreate, KwtWorktreeOpen,
-    kwt_command_failure_message,
+    KwtPullRequestImportRequest, KwtTmuxAttachMode, KwtWorktree, KwtWorktreeCreate,
+    KwtWorktreeOpen, kwt_command_failure_message,
 };
 pub use remote::{
     RemoteSessionInventory, RemoteTmuxConfig, RemoteTmuxError, RemoteTmuxHost, RemoteTmuxSnapshot,

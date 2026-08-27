@@ -531,17 +531,18 @@ pub(crate) fn finish_pending_creation(runtime: &Runtime, pending: &PendingCreati
     }
 }
 
-pub(crate) fn require_current_protected_selection(
+pub(crate) fn require_current_kwt_selection(
     runtime: &Runtime,
     selection: &SessionSelection,
 ) -> Result<(), WorkspaceError> {
-    let Some(socket_name) = selection.tmux_socket_name() else {
+    let Some(mode) = selection.tmux_attach_mode() else {
         return Ok(());
     };
-    let exact_worktree = runtime
+    let hosts = runtime
         .hosts
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let exact_worktree = hosts
         .iter()
         .filter(|host| {
             host.id() == selection.host_id()
@@ -552,15 +553,31 @@ pub(crate) fn require_current_protected_selection(
         .flat_map(ProjectItem::worktrees)
         .any(|worktree| {
             worktree.session_name() == selection.session()
-                && worktree.tmux_socket_name() == Some(socket_name)
+                && worktree.tmux_socket_name() == selection.tmux_socket_name()
+                && worktree.tmux_attach_mode() == mode
                 && worktree.path() == selection.worktree_path().unwrap_or_default()
                 && worktree.generation() == selection.worktree_generation()
-        });
+        })
+        || hosts
+            .iter()
+            .filter(|host| {
+                host.id() == selection.host_id()
+                    && host.endpoint() == selection.endpoint()
+                    && host.connection() == HostConnectionState::Ready
+            })
+            .flat_map(HostItem::directory_workspaces)
+            .any(|workspace| {
+                workspace.session_name() == selection.session()
+                    && workspace.tmux_socket_name() == selection.tmux_socket_name()
+                    && workspace.tmux_attach_mode() == mode
+                    && workspace.path() == selection.worktree_path().unwrap_or_default()
+                    && selection.worktree_generation().is_none()
+            });
     if exact_worktree {
         Ok(())
     } else {
         Err(WorkspaceError::new(
-            "protected worktree is not in the current inventory",
+            "KWT workspace is not in the current inventory",
         ))
     }
 }
