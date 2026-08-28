@@ -1132,6 +1132,42 @@ pub(crate) fn reinsert_retained_presentation(
     insert_retained_presentation(&scene.runtime, &scene.retained_presentations, presentation);
 }
 
+fn direct_worktree_attach_target(
+    snapshot: &HostSnapshot,
+    repository: &str,
+    registration_fingerprint: &str,
+    path: &str,
+    generation: Option<&str>,
+    session_name: &str,
+    tmux_socket_name: Option<&str>,
+) -> Result<AttachTarget, WorkspaceError> {
+    if let Some(generation) = generation {
+        return Ok(AttachTarget::Worktree {
+            repository: repository.to_owned(),
+            registration_fingerprint: registration_fingerprint.to_owned(),
+            path: path.to_owned(),
+            generation: generation.to_owned(),
+            session_name: session_name.to_owned(),
+            tmux_socket_name: tmux_socket_name.map(str::to_owned),
+        });
+    }
+    if tmux_socket_name.is_some() {
+        return Err(WorkspaceError::new(
+            "generationless worktree endpoint is unsupported",
+        ));
+    }
+    let session = snapshot
+        .sessions()
+        .iter()
+        .find(|session| session.name() == session_name)
+        .ok_or_else(|| {
+            WorkspaceError::new(
+                "generationless worktree session is not in the current tmux inventory",
+            )
+        })?;
+    Ok(AttachTarget::Tmux(session.identity().clone()))
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "the runtime/scene split lengthens shared-state paths without adding logic"
@@ -1192,14 +1228,15 @@ pub(crate) fn capture_attach_request(
                         }).map(|worktree| (project, worktree))
                     }) {
                         let target = match mode {
-                            host::KwtTmuxAttachMode::Direct => AttachTarget::Worktree {
-                                repository: project.repository().to_owned(),
-                                registration_fingerprint: project.registration_fingerprint().to_owned(),
-                                path: worktree.path().to_owned(),
-                                generation: worktree.generation().map(str::to_owned),
-                                session_name: worktree.session_name().to_owned(),
-                                tmux_socket_name: worktree.tmux_socket_name().map(str::to_owned),
-                            },
+                            host::KwtTmuxAttachMode::Direct => direct_worktree_attach_target(
+                                &context.snapshot,
+                                project.repository(),
+                                project.registration_fingerprint(),
+                                worktree.path(),
+                                worktree.generation(),
+                                worktree.session_name(),
+                                worktree.tmux_socket_name(),
+                            )?,
                             host::KwtTmuxAttachMode::Protected => {
                                 AttachTarget::ProtectedWorktree {
                                     repository: project.repository().to_owned(),
@@ -7119,12 +7156,7 @@ pub(crate) fn attach_fresh<'scene>(
                 path,
                 repository,
                 registration_fingerprint,
-                generation.as_deref().ok_or_else(|| {
-                    kwt_attachment_failure(
-                        &fresh,
-                        "worktree generation is unavailable; refresh KWT inventory before opening it",
-                    )
-                })?,
+                generation,
                 session_name,
             );
             launch_fresh_worktree(scene, request, term, &fresh, &open, &cancellation)?
@@ -7265,12 +7297,7 @@ pub(crate) fn attach_fresh_retained<'scene>(
                 path,
                 repository,
                 registration_fingerprint,
-                generation.as_deref().ok_or_else(|| {
-                    kwt_attachment_failure(
-                        &fresh,
-                        "worktree generation is unavailable; refresh KWT inventory before opening it",
-                    )
-                })?,
+                generation,
                 session_name,
             );
             let (worker, snapshot, name, geometry, _actual_term) = launch_fresh_worktree(
@@ -7488,14 +7515,15 @@ pub(crate) fn capture_kwt_worktree_request(
                         )
                     })?,
                 },
-                host::KwtTmuxAttachMode::Direct => AttachTarget::Worktree {
-                    repository: repository.to_owned(),
-                    registration_fingerprint: registration_fingerprint.to_owned(),
-                    path: worktree.path.clone(),
-                    generation: worktree.generation.clone(),
-                    session_name: worktree.session_name.clone(),
-                    tmux_socket_name: worktree.tmux_socket_name.clone(),
-                },
+                host::KwtTmuxAttachMode::Direct => direct_worktree_attach_target(
+                    &context.snapshot,
+                    repository,
+                    registration_fingerprint,
+                    &worktree.path,
+                    worktree.generation.as_deref(),
+                    &worktree.session_name,
+                    worktree.tmux_socket_name.as_deref(),
+                )?,
             },
             name: worktree.session_name.clone(),
             inventory_generation,

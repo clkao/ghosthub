@@ -1392,6 +1392,14 @@ const fn can_kill_worktree(
         }
 }
 
+const fn can_open_directory_workspace(
+    is_presented: bool,
+    attach_mode: KwtTmuxAttachMode,
+    kwt_open_available: bool,
+) -> bool {
+    is_presented || (matches!(attach_mode, KwtTmuxAttachMode::Direct) && kwt_open_available)
+}
+
 fn owns_created_worktree_navigation(
     pending: Option<u64>,
     event_generation: u64,
@@ -7581,9 +7589,11 @@ impl RootView {
             );
             let is_active = active == Some(&selection);
             let is_retained = retained.contains(&selection);
-            let can_open = is_active
-                || is_retained
-                || (workspace.session_available() && host.accepts_session_actions());
+            let can_open = can_open_directory_workspace(
+                is_active || is_retained,
+                workspace.tmux_attach_mode(),
+                host.accepts_session_actions() && host.kwt_available(),
+            );
             let can_kill = workspace.session_available() && host.accepts_session_actions();
             rows.push(Self::worktree_row(
                 host_index,
@@ -9499,10 +9509,11 @@ mod tests {
         advance_settings_focus, appearance_draft_is_persistable, appearance_preview_color,
         application_navigation_width, apply_new_worktree_failure, apply_worktree_removal_failure,
         available_herdr_row_actions, can_create_worktree, can_kill_worktree,
-        canonical_terminal_key_with, chrome_palette_for_terminal_theme, clear_terminal_input_state,
-        clears_after_input_delivery, clears_when_input_queue_is_empty, coalesce_last_resize,
-        coalesce_last_wheel, focused_settings_detail, has_ambiguous_worktree_source,
-        herdr_row_actions, herdr_session_menu_actions, host_header_action, host_landing_text,
+        can_open_directory_workspace, canonical_terminal_key_with,
+        chrome_palette_for_terminal_theme, clear_terminal_input_state, clears_after_input_delivery,
+        clears_when_input_queue_is_empty, coalesce_last_resize, coalesce_last_wheel,
+        focused_settings_detail, has_ambiguous_worktree_source, herdr_row_actions,
+        herdr_session_menu_actions, host_header_action, host_landing_text,
         input_queue_has_capacity, is_toggle_sidebar_shortcut, kill_confirmation_description,
         kill_confirmation_title, kwt_operation_failure_owns_dialog, named_key,
         new_session_validation, normalize_cell_width, owns_created_worktree_navigation,
@@ -9522,9 +9533,9 @@ mod tests {
     use workspace::{
         AppearanceSettingsDraft, CursorStyle, HerdrSessionItem, HerdrSessionState,
         HostConnectionState, HostDiagnostic, HostItem, KeyEvent, KeyInput, KwtBranchItem,
-        KwtPullRequestItem, Modifiers, MouseAction, MouseButton, MouseInput, NamedKey, ProjectItem,
-        SessionItem, SessionSelection, SshHostDraft, TerminalSettingsDraft, TerminalTheme,
-        WorkspaceContent, WorkspaceSnapshot, WorktreeItem,
+        KwtPullRequestItem, KwtTmuxAttachMode, Modifiers, MouseAction, MouseButton, MouseInput,
+        NamedKey, ProjectItem, SessionItem, SessionSelection, SshHostDraft, TerminalSettingsDraft,
+        TerminalTheme, WorkspaceContent, WorkspaceSnapshot, WorktreeItem,
     };
 
     #[test]
@@ -9820,6 +9831,15 @@ mod tests {
             }),
             WorktreeOpenMode::RepairOrOpen
         );
+    }
+
+    #[test]
+    fn stopped_direct_directory_workspaces_can_open_through_kwt() {
+        assert!(can_open_directory_workspace(
+            false,
+            KwtTmuxAttachMode::Direct,
+            true,
+        ));
     }
 
     #[test]

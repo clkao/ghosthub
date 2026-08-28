@@ -2776,7 +2776,7 @@ enum AttachTarget {
         repository: String,
         registration_fingerprint: String,
         path: String,
-        generation: Option<String>,
+        generation: String,
         session_name: String,
         tmux_socket_name: Option<String>,
     },
@@ -3065,7 +3065,7 @@ impl AttachRequest {
                 host::KwtTmuxAttachMode::Direct,
                 tmux_socket_name.clone(),
                 path,
-                generation.clone(),
+                Some(generation.clone()),
             );
         }
         if let AttachTarget::DirectoryWorkspace {
